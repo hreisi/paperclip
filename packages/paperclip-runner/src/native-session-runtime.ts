@@ -572,17 +572,8 @@ export async function executeNativeSession(options: ExecuteNativeSessionOptions)
   }
   options.onSession?.(session);
   let sessionClosePromise: Promise<void> | null = null;
-  const closeSession = () => {
-    if (sessionClosePromise === null) {
-      options.onSession?.(null);
-      sessionClosePromise = session.close({
-        reason: "native session execution complete",
-      });
-    }
-    return sessionClosePromise;
-  };
-  let executionSucceeded = false;
   let failedCleanupDeferred = false;
+  let sessionCloseRecoveryPromise: Promise<void> | null = null;
   const retainFailedCleanup = (cleanup: Promise<void>) => {
     failedCleanupDeferred = true;
     // Revoke reuse immediately while retaining a strong process-level owner
@@ -594,6 +585,47 @@ export async function executeNativeSession(options: ExecuteNativeSessionOptions)
       () => failedSessionCleanupOwners.delete(cleanup),
     );
   };
+  const startSessionClose = (reason: string) => {
+    const attempt = session.close({ reason });
+    sessionClosePromise = attempt;
+    return attempt;
+  };
+  const closeSession = () => {
+    if (sessionClosePromise === null) {
+      options.onSession?.(null);
+      const firstAttempt = startSessionClose(
+        "native session execution complete",
+      );
+      // Preserve the first close outcome for its caller. If that exact attempt
+      // fails, independently retain one ordered production retry so cleanup is
+      // not abandoned merely because execution has already returned. A still-
+      // pending first attempt is never overlapped or replaced.
+      const recovery = firstAttempt.then(
+        () => undefined,
+        async () => {
+          if (sessionClosePromise === firstAttempt) {
+            sessionClosePromise = null;
+          }
+          await startSessionClose(
+            "native session cleanup recovery after close failure",
+          );
+        },
+      );
+      sessionCloseRecoveryPromise = recovery;
+      retainFailedCleanup(recovery);
+      void recovery.finally(() => {
+        if (sessionCloseRecoveryPromise === recovery) {
+          sessionCloseRecoveryPromise = null;
+        }
+      }).catch(() => undefined);
+    }
+    const activeClose = sessionClosePromise;
+    if (activeClose === null) {
+      throw new Error("native session cleanup lost its active close attempt");
+    }
+    return activeClose;
+  };
+  let executionSucceeded = false;
   try {
     const checkpoint = async () => {
       const snapshot = await session.snapshot();
