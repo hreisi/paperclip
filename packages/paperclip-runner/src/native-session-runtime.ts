@@ -13,6 +13,7 @@ const OPTIONAL_SESSION_CANCELLATION_GRACE_MS = 100;
 const FAILED_OPERATION_SETTLEMENT_GRACE_MS = 100;
 const failedSessionCleanupOwners = new Set<Promise<void>>();
 const FAILED_SESSION_CLOSE_RETRY_MS = 1_000;
+const MAX_FAILED_SESSION_CLOSE_RETRIES = 3;
 
 export interface ExecuteNativeSessionOptions {
   input: NativeExecutionInput;
@@ -605,8 +606,9 @@ export async function executeNativeSession(options: ExecuteNativeSessionOptions)
         "native session execution complete",
       );
       // Preserve the first close outcome for its caller. If an exact attempt
-      // fails, retain one ordered, delay-bounded production loop until cleanup
-      // succeeds. A still-pending attempt is never overlapped or replaced.
+      // fails, retain one ordered, delay-bounded production recovery within a
+      // finite retry budget. A still-pending attempt is never overlapped or
+      // replaced, and repeated terminal failure cannot create an immortal loop.
       const recovery = (async () => {
         let attempt = firstAttempt;
         let retryCount = 0;
@@ -614,7 +616,10 @@ export async function executeNativeSession(options: ExecuteNativeSessionOptions)
           try {
             await attempt;
             return;
-          } catch {
+          } catch (error) {
+            if (retryCount >= MAX_FAILED_SESSION_CLOSE_RETRIES) {
+              throw error;
+            }
             retryCount += 1;
           }
           await waitForSessionCloseRetry();
