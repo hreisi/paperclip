@@ -12,6 +12,7 @@ export const DEFAULT_NATIVE_RUNTIME_INPUT_LIVE_WINDOW_MS = 120_000;
 const OPTIONAL_SESSION_CANCELLATION_GRACE_MS = 100;
 const FAILED_OPERATION_SETTLEMENT_GRACE_MS = 100;
 const failedSessionCleanupOwners = new Set<Promise<void>>();
+const FAILED_SESSION_CLOSE_RETRY_MS = 1_000;
 
 export interface ExecuteNativeSessionOptions {
   input: NativeExecutionInput;
@@ -98,6 +99,13 @@ async function settlesWithin(operation: Promise<unknown>, timeoutMs: number): Pr
   ]);
   if (graceTimer !== undefined) clearTimeout(graceTimer);
   return settled;
+}
+
+function waitForSessionCloseRetry(): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, FAILED_SESSION_CLOSE_RETRY_MS);
+    timer.unref?.();
+  });
 }
 
 async function settleBeforeAbort<T>(
@@ -596,21 +604,28 @@ export async function executeNativeSession(options: ExecuteNativeSessionOptions)
       const firstAttempt = startSessionClose(
         "native session execution complete",
       );
-      // Preserve the first close outcome for its caller. If that exact attempt
-      // fails, independently retain one ordered production retry so cleanup is
-      // not abandoned merely because execution has already returned. A still-
-      // pending first attempt is never overlapped or replaced.
-      const recovery = firstAttempt.then(
-        () => undefined,
-        async () => {
-          if (sessionClosePromise === firstAttempt) {
+      // Preserve the first close outcome for its caller. If an exact attempt
+      // fails, retain one ordered, delay-bounded production loop until cleanup
+      // succeeds. A still-pending attempt is never overlapped or replaced.
+      const recovery = (async () => {
+        let attempt = firstAttempt;
+        let retryCount = 0;
+        while (true) {
+          try {
+            await attempt;
+            return;
+          } catch {
+            retryCount += 1;
+          }
+          await waitForSessionCloseRetry();
+          if (sessionClosePromise === attempt) {
             sessionClosePromise = null;
           }
-          await startSessionClose(
-            "native session cleanup recovery after close failure",
+          attempt = startSessionClose(
+            `native session cleanup recovery after close failure (${retryCount})`,
           );
-        },
-      );
+        }
+      })();
       sessionCloseRecoveryPromise = recovery;
       retainFailedCleanup(recovery);
       void recovery.finally(() => {
