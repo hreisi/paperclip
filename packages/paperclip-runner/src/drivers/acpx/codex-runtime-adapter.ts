@@ -434,6 +434,7 @@ async function boundedCloseOutcome(
 
 class SpawnedChildSet {
   readonly #children = new Set<ChildProcess>();
+  readonly #terminations = new Map<ChildProcess, Promise<unknown[]>>();
   #terminating = false;
 
   add(child: ChildProcess): ChildProcess {
@@ -441,14 +442,34 @@ class SpawnedChildSet {
     const forget = () => this.#children.delete(child);
     child.once("exit", forget);
     child.once("close", forget);
-    if (this.#terminating) void terminateChild(child);
+    if (this.#terminating) this.#startTermination(child);
     return child;
   }
 
   async terminate(): Promise<unknown[]> {
     this.#terminating = true;
-    const children = [...this.#children];
-    return (await Promise.all(children.map(terminateChild))).flat();
+    for (const child of this.#children) this.#startTermination(child);
+    const errors: unknown[] = [];
+    // A provider can be spawned while another child is between TERM and KILL.
+    // Keep joining tracked attempts until the owned set reaches a stable empty
+    // point so failed admission and sidecar shutdown cannot lose that child.
+    while (this.#terminations.size > 0) {
+      errors.push(...(await Promise.all([...this.#terminations.values()])).flat());
+    }
+    return errors;
+  }
+
+  #startTermination(child: ChildProcess): Promise<unknown[]> {
+    const existing = this.#terminations.get(child);
+    if (existing) return existing;
+    const termination = terminateChild(child).catch((error: unknown) => [error]);
+    this.#terminations.set(child, termination);
+    termination.then(() => {
+      if (this.#terminations.get(child) === termination) {
+        this.#terminations.delete(child);
+      }
+    });
+    return termination;
   }
 }
 
@@ -468,12 +489,12 @@ async function terminateChild(child: ChildProcess): Promise<unknown[]> {
   }
   if (!(await waitForExit(child, 2_000))) {
     errors.push(new Error("ACPX provider did not exit after SIGKILL"));
-    errors.push(...detachUnresponsiveChild(child));
+    errors.push(...closeUnresponsiveChildStreams(child));
   }
   return errors;
 }
 
-function detachUnresponsiveChild(child: ChildProcess): unknown[] {
+function closeUnresponsiveChildStreams(child: ChildProcess): unknown[] {
   const errors: unknown[] = [];
   for (const stream of [child.stdin, child.stdout, child.stderr]) {
     if (!stream) continue;
@@ -483,11 +504,9 @@ function detachUnresponsiveChild(child: ChildProcess): unknown[] {
       errors.push(error);
     }
   }
-  try {
-    child.unref();
-  } catch (error) {
-    errors.push(error);
-  }
+  // Do not unref a provider that ignored SIGKILL. Keeping the child-process
+  // handle referenced prevents the sidecar from exiting while it still owns a
+  // live provider and makes the failed cleanup externally observable.
   return errors;
 }
 
